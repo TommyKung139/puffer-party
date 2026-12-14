@@ -4,18 +4,69 @@
 // Change the prefix if you fork this so your rooms never collide with someone else's.
 export const PEER_PREFIX = 'krillion-puffer-party-v1-';
 
-export const PEER_OPTIONS = {
-  debug: 1,
-  config: {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun.cloudflare.com:3478' },
-      // If phones on mobile data can't connect, add a TURN server here, e.g.
-      // { urls: 'turn:your.turn.server:3478', username: '...', credential: '...' },
-    ],
-  },
-};
+const BASE_ICE = [
+  { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
+];
+
+// Fetches ICE servers (STUN + TURN relay, if configured) from /api/turn once per page.
+// Never fails: without the API you still get STUN, i.e. direct connections only.
+let netInfoPromise = null;
+export function loadNetInfo() {
+  if (!netInfoPromise) {
+    netInfoPromise = (async () => {
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 4000);
+        const r = await fetch('api/turn', { cache: 'no-store', signal: ctrl.signal });
+        clearTimeout(t);
+        const j = await r.json();
+        if (Array.isArray(j.iceServers) && j.iceServers.length) {
+          return { iceServers: j.iceServers, relay: !!j.relay, configured: !!j.configured, error: j.error || null };
+        }
+      } catch { /* static hosting or offline: fall through */ }
+      return { iceServers: BASE_ICE, relay: false, configured: false, error: null };
+    })();
+  }
+  return netInfoPromise;
+}
+
+// forceRelay: only use the TURN relay (skips direct paths that a picky Wi-Fi would block).
+// Also available as ?relay=1 in the URL for troubleshooting.
+export async function peerOptions({ forceRelay = false } = {}) {
+  const info = await loadNetInfo();
+  const wantRelay = (forceRelay || new URLSearchParams(location.search).get('relay') === '1') && info.relay;
+  return {
+    debug: 1,
+    config: {
+      iceServers: info.iceServers,
+      iceTransportPolicy: wantRelay ? 'relay' : 'all',
+    },
+  };
+}
+
+// Which path a live connection took: 'relay' (through TURN) or 'direct'. null if unknown.
+export async function connectionRoute(dataConnection) {
+  try {
+    const pc = dataConnection && dataConnection.peerConnection;
+    if (!pc || !pc.getStats) return null;
+    const stats = await pc.getStats();
+    let pair = null;
+    stats.forEach((r) => {
+      if (r.type === 'transport' && r.selectedCandidatePairId) pair = stats.get(r.selectedCandidatePairId) || pair;
+    });
+    if (!pair) {
+      stats.forEach((r) => {
+        if (!pair && r.type === 'candidate-pair' && r.state === 'succeeded' && (r.nominated || r.selected)) pair = r;
+      });
+    }
+    if (!pair) return null;
+    const local = stats.get(pair.localCandidateId);
+    const remote = stats.get(pair.remoteCandidateId);
+    return (local && local.candidateType === 'relay') || (remote && remote.candidateType === 'relay') ? 'relay' : 'direct';
+  } catch {
+    return null;
+  }
+}
 
 export const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 

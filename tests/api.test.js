@@ -53,3 +53,15 @@ test('judge happy path returns verdict + rate limit', async () => {
   const r = res(); await judge(req({ category: 'c', answer: 'a', previous: [] }), r);
   assert.equal(r.code, 200); assert.equal(r.body.verdict, 'pass'); assert.equal(r.body.rateLimit.limit, 50);
 });
+
+test('unreadable model reply is an error (host retries), not a verdict', async () => {
+  mockFetch([[200, { text: JSON.stringify({ content: [{ type: 'text', text: 'hmm, not sure' }] }) }]]);
+  const r = res(); await judge(req({ category: 'c', answer: 'a', previous: [] }), r);
+  assert.equal(r.code, 502);
+});
+
+test('unsure is passed through to the host', async () => {
+  mockFetch([[200, { text: JSON.stringify({ content: [{ type: 'text', text: '{"verdict":"unsure","reason":"查不到"}' }] }) }]]);
+  const r = res(); await judge(req({ category: 'c', answer: 'a', previous: [] }), r);
+  assert.equal(r.body.verdict, 'unsure');
+});

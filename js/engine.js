@@ -25,7 +25,7 @@ export function normalizeAnswer(s) {
 export class Engine {
   constructor(opts = {}) {
     const { pickCategory, ...settings } = opts;
-    this.settings = { turnSeconds: 5, maxStrikes: 3, minPlayers: 2, maxPlayers: 8, ...settings };
+    this.settings = { turnSeconds: 10, maxStrikes: 3, minPlayers: 2, maxPlayers: 8, ...settings };
     this.pickCategory = pickCategory || (() => '自由發揮');
     this.players = [];
     this.phase = PHASE.LOBBY;
@@ -38,7 +38,7 @@ export class Engine {
     this.categoryNo = 0;
     this.catReason = null; // 'start' | 'stuck' | 'skip'
     this.answers = [];
-    this.failed = new Set(); // players who failed since the last correct answer
+    this.failed = new Set(); // players who already failed on the current category
     this.pending = null;
     this.verdict = null;
     this.lastVerdict = null;
@@ -206,7 +206,6 @@ export class Engine {
       if (v.pass) {
         if (v.text) this.answers.push({ text: v.text, key: v.key || normalizeAnswer(v.text), playerId: p.id });
         p.correct++;
-        this.failed.clear();
       } else {
         p.strikes++;
         if (p.strikes >= this.settings.maxStrikes && !p.out) {
@@ -277,8 +276,8 @@ export class Engine {
     if (this.alive().length <= this._endAt()) return this._finish();
     const next = this._nextAliveAfter(this.currentId);
     this.currentId = next.id;
-    // Everyone since the last correct answer got stuck and it's back to
-    // someone who already failed on this category -> fresh category.
+    // The turn came back to someone who already failed on this category
+    // (wrong, duplicate, time-out or "don't know") -> fresh category, and they start it.
     if (this.failed.has(next.id)) return this._newCategory('stuck');
     this._beginTurn();
   }

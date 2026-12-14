@@ -125,6 +125,8 @@ kbd {
 .join-label { margin-top: 1rem; font-weight: 700; font-size: 1.15rem; color: #3b5068; }
 .room { font-family: var(--display); font-size: clamp(3rem, 6vw, 5.5rem); letter-spacing: .15em; line-height: 1.1; margin-top: .2rem; }
 .join-url { font-size: .95rem; color: #5b6f86; word-break: break-all; }
+.relay-note { margin-top: .6rem; font-size: .85rem; font-weight: 700; color: #5b6f86; }
+.slot-route { font-size: .75rem; font-weight: 700; opacity: .75; }
 .warn { margin-top: .8rem; padding: .6rem .8rem; border-radius: 12px; background: #ffe2e2; color: #a01d1d; font-weight: 700; font-size: .95rem; }
 
 .side { display: flex; flex-direction: column; gap: 1.2rem; }

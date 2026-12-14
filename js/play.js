@@ -1,6 +1,8 @@
 // Phone controller. Shows the category and whose turn it is; lets you type and send.
 import { pufferSVG } from './puffer.js';
-import { PEER_PREFIX, PEER_OPTIONS, escapeHtml as esc, setHTML, strikePips, keepAwake } from './shared.js';
+import {
+  PEER_PREFIX, peerOptions, loadNetInfo, connectionRoute, escapeHtml as esc, setHTML, strikePips, keepAwake,
+} from './shared.js';
 
 const $ = (s) => document.querySelector(s);
 const params = new URLSearchParams(location.search);
@@ -23,6 +25,11 @@ let lastVibeTurn = -1;
 let retries = 0;
 let retryTimer = null;
 let openTimer = null;
+let attempt = 0; // connection attempts since the last success
+let lastError = null; // 'signal' | 'ice' | null
+let route = null; // 'direct' | 'relay'
+let stickyRelay = false; // this network needed the relay once -> use it right away on reconnects
+loadNetInfo(); // start fetching relay config right away
 
 // ---------------- join form ----------------
 const joinForm = $('#joinForm');
@@ -70,39 +77,70 @@ function showJoinView(msg) {
 }
 
 // ---------------- networking ----------------
-function connect() {
+let connectSeq = 0;
+
+async function connect() {
   clearTimeout(retryTimer);
   clearTimeout(openTimer);
   if (peer) { try { peer.destroy(); } catch { /* ignore */ } }
+  peer = null;
   conn = null;
+  route = null;
   status = joined ? 'reconnecting' : 'connecting';
   renderConn();
 
-  peer = new window.Peer(PEER_OPTIONS);
-  peer.on('open', () => {
-    conn = peer.connect(PEER_PREFIX + room, { reliable: true, serialization: 'json' });
-    conn.on('open', () => {
+  const seq = ++connectSeq;
+  const info = await loadNetInfo();
+  // First try lets WebRTC pick the best path. If that failed, the Wi-Fi is probably
+  // blocking direct connections, so go straight through the relay.
+  const forceRelay = info.relay && (stickyRelay || attempt >= 1);
+  const opts = await peerOptions({ forceRelay });
+  if (seq !== connectSeq) return; // a newer attempt started meanwhile
+  attempt++;
+
+  const p = new window.Peer(opts);
+  peer = p;
+  p.on('open', () => {
+    const c = p.connect(PEER_PREFIX + room, { reliable: true, serialization: 'json' });
+    conn = c;
+    c.on('open', () => {
+      if (conn !== c) return;
       clearTimeout(openTimer);
       status = 'open';
       retries = 0;
-      conn.send({ t: 'join', id: myId, name: myName });
+      attempt = 0;
+      lastError = null;
+      if (forceRelay) stickyRelay = true;
+      c.send({ t: 'join', id: myId, name: myName });
       renderConn();
+      // Tell the host whether we're direct or relayed (shown in the lobby for troubleshooting).
+      setTimeout(async () => {
+        route = await connectionRoute(c);
+        if (route && conn === c) send({ t: 'route', route });
+        render();
+      }, 1500);
     });
-    conn.on('data', onMsg);
-    conn.on('close', onDrop);
-    conn.on('error', onDrop);
+    c.on('data', onMsg);
+    c.on('close', () => { if (conn === c) onDrop(); });
+    c.on('error', () => { if (conn === c) onDrop(); });
   });
-  peer.on('error', (err) => {
+  p.on('error', (err) => {
+    if (peer !== p) return;
     if (err.type === 'peer-unavailable' && !joined) {
       status = 'idle';
-      try { peer.destroy(); } catch { /* ignore */ }
+      try { p.destroy(); } catch { /* ignore */ }
       showJoinError(`找不到房間 ${room}，請確認房號，或請主持人重新開房`);
       return;
     }
+    if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(err.type)) lastError = 'signal';
     onDrop();
   });
-  // WebRTC sometimes just hangs instead of erroring.
-  openTimer = setTimeout(() => { if (status !== 'open') onDrop(); }, 12000);
+  // WebRTC sometimes just hangs instead of erroring (typical when Wi-Fi blocks the direct path).
+  openTimer = setTimeout(() => {
+    if (peer !== p || status === 'open') return;
+    lastError = p.open ? 'ice' : 'signal';
+    onDrop();
+  }, 8000);
 }
 
 function onDrop() {
@@ -113,13 +151,21 @@ function onDrop() {
   renderConn();
   clearTimeout(retryTimer);
   retries++;
-  if (!joined && retries > 3) {
+  if (!joined && retries > 4) {
     status = 'idle';
     try { peer && peer.destroy(); } catch { /* ignore */ }
-    showJoinError('連不上主持人。試試和主持人連同一個 Wi-Fi，再加入一次。');
+    showJoinError(failMessage());
     return;
   }
-  retryTimer = setTimeout(connect, Math.min(800 * 2 ** retries, 8000));
+  if (!joined) $('#joinBtn').textContent = `連線中…（第 ${retries + 1} 次嘗試）`;
+  retryTimer = setTimeout(connect, Math.min(600 * 2 ** retries, 6000));
+}
+
+function failMessage() {
+  if (lastError === 'signal') {
+    return '連不上配對伺服器（可能是這個網路擋住了）。試試切換網路（Wi-Fi ↔ 行動網路），再加入一次。';
+  }
+  return '連不上主持人：網路擋住了手機和主持人之間的連線。請主持人設定中繼伺服器（README「Wi-Fi 連不上？」），或試試切換網路（Wi-Fi ↔ 行動網路）。';
 }
 
 function send(msg) {
@@ -161,7 +207,9 @@ function renderConn() {
   const el = $('#conn');
   const show = joined && status !== 'open';
   el.hidden = !show;
-  el.textContent = retries > 4 ? '一直連不上…主持人可能關掉或重新整理了房間' : '重新連線中…';
+  el.textContent = retries > 4
+    ? '一直連不上…主持人可能關掉或重新整理了房間，或試試改用行動網路'
+    : `重新連線中…${attempt >= 2 ? '（改走中繼伺服器）' : ''}`;
 }
 
 // ---------------- rendering ----------------
@@ -188,7 +236,7 @@ function render() {
   setHTML($('#me'), me
     ? `<div class="p-fish">${pufferSVG(me)}</div>
        <div class="p-who"><div class="p-name">${esc(me.name)}</div>${strikePips(me, max)}</div>
-       <div class="p-room">房號 ${esc(state.room || room)}</div>`
+       <div class="p-room">房號 ${esc(state.room || room)}${route ? `<br>${route === 'relay' ? '🛰 中繼' : '⚡ 直連'}` : ''}</div>`
     : '');
 
   const cat = state.category ? `<div class="p-label">題目</div><div class="p-cat">${esc(state.category)}</div>` : '';
@@ -200,11 +248,13 @@ function render() {
         <p>看大螢幕，等主持人開始</p>
         <p class="muted">${state.players.length} 位玩家：${state.players.map((p) => `<b style="color:${p.color}">${esc(p.name)}</b>`).join('、')}</p>`;
       break;
-    case 'newcat':
-      stage = `<div class="p-label">${state.catReason === 'stuck' ? '一輪都答不出來，換題！' : '新題目！'}</div>
+    case 'newcat': {
+      const stuckWho = cur && cur.id === myId ? '你' : (cur ? esc(cur.name) : '');
+      stage = `<div class="p-label">${state.catReason === 'stuck' ? `${stuckWho}這題答錯過，換題！` : '新題目！'}</div>
         <div class="p-cat">${esc(state.category)}</div>
         <p>由 ${curName} 開始${cur && cur.id === myId ? '（就是你！先想好答案）' : ''}</p>`;
       break;
+    }
     case 'turn':
       stage = `${cat}<div class="p-turn ${myTurn ? 'mine' : ''}">${cur && cur.id === myId ? '輪到你！' : `輪到 ${curName}`}</div>`;
       break;

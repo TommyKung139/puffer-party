@@ -5,7 +5,7 @@ import { CATEGORIES } from './categories.js';
 import { pufferSVG } from './puffer.js';
 import { sfx } from './sfx.js';
 import {
-  PEER_PREFIX, PEER_OPTIONS, randomCode, escapeHtml as esc, shuffle, setHTML, strikePips, keepAwake,
+  PEER_PREFIX, peerOptions, loadNetInfo, randomCode, escapeHtml as esc, shuffle, setHTML, strikePips, keepAwake,
 } from './shared.js';
 
 const $ = (s) => document.querySelector(s);
@@ -13,9 +13,9 @@ const params = new URLSearchParams(location.search);
 const DEV = params.has('dev'); // ?dev lets you start with 1+ players for testing
 
 // ---------------- settings ----------------
-const SETTINGS_KEY = 'kpp-host-settings';
+const SETTINGS_KEY = 'kpp-host-settings-v2';
 const settings = Object.assign(
-  { turnSeconds: 5, judge: 'ai', source: 'bank', custom: '', aiFallback: 'pass' },
+  { turnSeconds: 10, judge: 'ai', source: 'bank', custom: '', aiFallback: 'pass' },
   (() => { try { return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch { return {}; } })(),
 );
 const saveSettings = () => { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* private mode */ } };
@@ -207,7 +207,10 @@ async function callJudge(category, answer, previous, { timeoutMs = 9500 } = {}) 
     if (!r.ok) throw new JudgeError(j.error || `HTTP ${r.status}`, j.kind || 'other');
     aiGate.onRateInfo(j.rateLimit);
     if (!['pass', 'fail', 'unsure'].includes(j.verdict)) throw new JudgeError('bad verdict', 'other');
-    return { pass: j.verdict !== 'fail', unsure: j.verdict === 'unsure', reason: j.reason || '', model: j.model };
+    // House rule: if the AI isn't sure, it counts as wrong (host can still overrule with O).
+    const unsure = j.verdict === 'unsure';
+    const reason = unsure ? `AI 不確定，算答錯${j.reason ? `（${j.reason}）` : ''}` : (j.reason || '');
+    return { pass: j.verdict === 'pass', unsure, reason, model: j.model };
   } catch (err) {
     aiGate.onError(err.kind);
     throw err;
@@ -406,10 +409,14 @@ let netStatus = 'connecting';
 const conns = new Map(); // playerId -> DataConnection
 const connIds = new Map(); // DataConnection -> playerId
 
-function openRoom() {
+const routes = new Map(); // playerId -> 'direct' | 'relay' (reported by the phone)
+let netInfo = { relay: false, configured: false, error: null };
+
+async function openRoom() {
   roomCode = randomCode();
   netStatus = 'connecting';
-  peer = new window.Peer(PEER_PREFIX + roomCode, PEER_OPTIONS);
+  netInfo = await loadNetInfo();
+  peer = new window.Peer(PEER_PREFIX + roomCode, await peerOptions());
   peer.on('open', () => { netStatus = 'ok'; render(); });
   peer.on('connection', onConnection);
   peer.on('disconnected', () => {
@@ -469,6 +476,8 @@ function onMessage(conn, msg) {
     if (!r.ok) return;
     update();
     if (r.judge) runJudge(r);
+  } else if (msg.t === 'route') {
+    if (msg.route === 'relay' || msg.route === 'direct') { routes.set(id, msg.route); render(); }
   } else if (msg.t === 'draft') {
     onDraft(id, msg);
   } else if (msg.t === 'skip') {
@@ -537,6 +546,7 @@ const TEMPLATES = {
         <div class="room" id="roomCode">····</div>
         <div class="join-url" id="joinUrl"></div>
         <div class="warn" id="netWarn" hidden></div>
+        <div class="relay-note" id="relayNote"></div>
       </div>
       <div class="side">
         <div class="players-head"><h2>玩家</h2><span id="pcount"></span></div>
@@ -577,7 +587,7 @@ const TEMPLATES = {
       <span>⏱ <b id="ruleSec">5</b> 秒內沒答 = ✕</span>
       <span>❌ 答錯或重複 = ✕</span>
       <span>💥 3 個 ✕ 出局</span>
-      <span>🔄 一輪都答不出來就換題</span>
+      <span>🔄 這題答錯過的人又輪到 → 直接換題</span>
       <span>🏆 最後一隻河豚獲勝</span>
     </footer>
   </section>`,
@@ -687,6 +697,11 @@ function renderLobby() {
   $('#joinUrl').textContent = roomCode && netStatus === 'ok' ? joinUrl().replace(/^https?:\/\//, '') : '';
   renderQR();
 
+  setHTML($('#relayNote'), netInfo.relay
+    ? '🛰 中繼伺服器已啟用：Wi-Fi 擋住直連時會自動改走中繼'
+    : netInfo.configured
+      ? '⚠️ 中繼伺服器設定有誤（看 Vercel 的 log），目前只能直連'
+      : '⚠️ 沒有設定中繼伺服器：有些 Wi-Fi 會連不上（設定方式見 README）');
   const warn = $('#netWarn');
   const isLocal = ['localhost', '127.0.0.1', '::1'].includes(location.hostname);
   let w = '';
@@ -708,6 +723,7 @@ function renderLobby() {
       ? `<div class="slot filled ${p.connected ? '' : 'offline'}" style="--pc:${p.color}">
            <div class="slot-fish">${pufferSVG(p)}</div>
            <div class="slot-name">${esc(p.name)}${p.connected ? '' : ' 📵'}</div>
+           ${p.connected && routes.get(p.id) ? `<div class="slot-route">${routes.get(p.id) === 'relay' ? '🛰 中繼' : '⚡ 直連'}</div>` : ''}
            <button class="kick" data-action="kick" data-id="${esc(p.id)}" title="移出">✕</button>
          </div>`
       : `<div class="slot empty"><div class="slot-fish ghost">${pufferSVG({ color: '#ffffff' })}</div><div class="slot-name">${i < min ? '等待加入…' : '（可選）'}</div></div>`;
@@ -832,7 +848,9 @@ function renderGame() {
   const ov = $('#overlay');
   let ovHTML = '';
   if (ph === PHASE.NEWCAT && cur) {
-    const label = { start: '第一題！', stuck: '一整輪都答不出來！換題', skip: '換題！' }[engine.catReason] || '新題目';
+    const label = engine.catReason === 'stuck'
+      ? `<span style="color:${cur.color}">${esc(cur.name)}</span> 這題答錯過，換題！`
+      : ({ start: '第一題！', skip: '換題！' }[engine.catReason] || '新題目');
     ovHTML = `<div class="newcat">
       <div class="nc-label">${label}</div>
       <div class="nc-cat">${esc(engine.category)}</div>

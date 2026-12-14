@@ -55,6 +55,10 @@ test('3 strikes and you are out; out players are skipped', () => {
     passTurn(e, `x${lap}a`);
     passTurn(e, `x${lap}b`);
     passTurn(e, `x${lap}c`);
+    if (lap < 2) {
+      assert.equal(e.phase, PHASE.NEWCAT); // p0 failed this category -> new one
+      e.beginTurn();
+    }
   }
   assert.equal(e.player('p0').out, true);
   assert.equal(e.player('p0').strikes, 3);
@@ -77,17 +81,37 @@ test('whole lap of failures -> new category for the player it came back to', () 
   assert.equal(e.answers.length, 0);
 });
 
-test('a correct answer resets the stuck streak', () => {
+test('if you failed this category and it comes back to you -> new category, even after correct answers', () => {
   const e = setup(4);
   e.start(first);
   e.beginTurn();
-  failTurn(e); // p0
-  failTurn(e); // p1
-  passTurn(e, 'ok'); // p2
-  failTurn(e); // p3
-  assert.equal(e.phase, PHASE.TURN); // back to p0, no new category
-  assert.equal(e.currentId, 'p0');
+  passTurn(e, 'a'); // p0
+  failTurn(e); // p1 failed
+  passTurn(e, 'b'); // p2
+  passTurn(e, 'c'); // p3
+  passTurn(e, 'd'); // p0
+  assert.equal(e.phase, PHASE.NEWCAT); // back to p1, who failed earlier
+  assert.equal(e.catReason, 'stuck');
+  assert.equal(e.currentId, 'p1');
+  assert.equal(e.categoryNo, 2);
+  e.beginTurn();
+  // the new category starts clean
+  passTurn(e, 'x'); // p1
+  passTurn(e, 'y'); // p2
+  assert.equal(e.phase, PHASE.TURN);
+});
+
+test('players who never failed keep going round', () => {
+  const e = setup(4);
+  e.start(first);
+  e.beginTurn();
+  for (let i = 0; i < 8; i++) passTurn(e, `ans${i}`);
+  assert.equal(e.phase, PHASE.TURN);
   assert.equal(e.categoryNo, 1);
+});
+
+test('default turn is 10 seconds', () => {
+  assert.equal(new Engine().settings.turnSeconds, 10);
 });
 
 test('stuck streak still works when the first failer got eliminated', () => {
